@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Jimmy</title>
+<style>
+:root{--bg:#fff8e7;--fg:#27140f;--box:#fff;--red:#b3180f;--gold:#ffc72c;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#221311;--fg:#fdeed2;--box:#38201c;color-scheme:dark}}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif;display:flex;flex-direction:column}
+header{background:var(--red);color:#fff;padding:10px 14px;display:flex;gap:8px;align-items:center;border-bottom:5px solid var(--gold)}
+h1{margin:0;font-size:22px;flex:1}
+button,input,textarea{font:inherit;border-radius:10px;border:1px solid #9996;padding:9px 12px;background:var(--box);color:var(--fg)}
+button{background:var(--gold);color:#27140f;font-weight:600}
+#log{flex:1;overflow:auto;padding:14px}
+.m{max-width:85%;padding:10px 14px;border-radius:16px;margin:0 0 10px;background:var(--box);white-space:pre-wrap;overflow-wrap:anywhere;width:fit-content}
+.user{margin-left:auto;background:var(--red);color:#fff}
+form{display:flex;gap:6px;padding:10px;flex-wrap:wrap}#text{flex:1;min-width:0}
+dialog{width:min(560px,94vw);background:var(--bg);color:var(--fg);border-radius:14px}
+dialog label{display:block;margin:10px 0 4px}dialog input,dialog textarea{width:100%}
+</style></head><body>
+<header><h1>Jimmy</h1><label><input type="checkbox" id="speak"> Read aloud</label><button id="open">Settings</button></header>
+<main id="log" aria-live="polite"></main>
+<form id="chat"><input type="file" id="files" accept="image/png,image/jpeg,image/webp" multiple style="width:100%"><input id="text" placeholder="Message Jimmy"><button>Send</button></form>
+<dialog id="dlg">
+<label for="url">Worker address</label><input id="url" placeholder="https://jimmy.yourname.workers.dev">
+<label for="pw">Password</label><input id="pw" type="password">
+<p><button id="connect">Connect</button></p>
+<label for="prompt">System prompt</label><textarea id="prompt" rows="6"></textarea>
+<label for="note">Memory note</label><textarea id="note" rows="3"></textarea>
+<label for="gemini">Gemini models, first is tried first</label><textarea id="gemini" rows="4"></textarea>
+<label for="openrouter">OpenRouter models</label><textarea id="openrouter" rows="3"></textarea>
+<p><button id="save">Save changes</button> <button id="export">Export memory</button> <button id="wipe">Wipe memory</button> <button id="close">Close</button></p>
+<p id="status" role="status"></p></dialog>
+<script>
+const $ = id => document.getElementById(id);
+const FIELDS = ["prompt","note","gemini","openrouter"];
+let history = [], loaded = null;
+$("url").value = localStorage.getItem("url") || "";
+$("pw").value = sessionStorage.getItem("pw") || "";
+async function api(path, body) {
+  const r = await fetch($("url").value.replace(/\/+$/, "") + path, { method: body ? "POST" : "GET",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + encodeURIComponent($("pw").value) },
+    body: body && JSON.stringify(body) });
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.error);
+  return d;
+}
+function add(role, text) {
+  const el = document.createElement("div");
+  el.className = "m " + role; el.textContent = text;
+  $("log").append(el); el.scrollIntoView();
+  return el;
+}
+const run = fn => async e => { e.preventDefault(); try { await fn(); } catch (err) { $("status").textContent = err.message; add("assistant", err.message); } };
+async function connect() {
+  const s = await api("/state");
+  localStorage.setItem("url", $("url").value); sessionStorage.setItem("pw", $("pw").value);
+  loaded = s; history = s.history; FIELDS.forEach(f => $(f).value = s[f]);
+  $("log").textContent = ""; history.forEach(m => add(m.role, m.content));
+  $("status").textContent = "Connected";
+}
+$("connect").onclick = run(connect);
+$("open").onclick = () => $("dlg").showModal();
+$("close").onclick = () => $("dlg").close();
+$("save").onclick = run(async () => {
+  if (!loaded) throw new Error("Connect first.");
+  for (const f of FIELDS) if ($(f).value !== loaded[f]) { await api("/save", { field: f, value: $(f).value }); loaded[f] = $(f).value; }
+  $("status").textContent = "Saved";
+});
+$("wipe").onclick = run(async () => {
+  if ($("wipe").textContent !== "Tap again to wipe") { $("wipe").textContent = "Tap again to wipe"; return; }
+  await api("/wipe", {}); $("wipe").textContent = "Wipe memory"; await connect();
+});
+$("export").onclick = run(async () => {
+  const s = await api("/state"), a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([JSON.stringify({ history: s.history, extra_note: s.note }, null, 2)]));
+  a.download = "jimmy_memory.json"; a.click();
+});
+const read = file => new Promise((ok, no) => {
+  if (file.size > 5242880) return no(new Error("Images must be under 5 MB."));
+  const r = new FileReader(); r.onload = () => ok({ mimeType: file.type, data: r.result.split(",")[1] }); r.onerror = no; r.readAsDataURL(file);
+});
+$("chat").onsubmit = run(async () => {
+  const text = $("text").value.trim(), picked = [...$("files").files].slice(0, 3);
+  if (!text && !picked.length) return;
+  const images = await Promise.all(picked.map(read));
+  add("user", text || "(image)");
+  const wait = add("assistant", "Jimmy is typing..."), btn = $("chat").querySelector("button");
+  btn.disabled = true;
+  try {
+    const out = await api("/chat", { text, images });
+    wait.textContent = out.reply; wait.title = out.model;
+    $("text").value = ""; $("files").value = "";
+    if ($("speak").checked) speechSynthesis.speak(new SpeechSynthesisUtterance(out.reply));
+  } finally { btn.disabled = false; if (wait.textContent === "Jimmy is typing...") wait.remove(); }
+});
+if ($("url").value && $("pw").value) connect().catch(e => add("assistant", e.message)); else $("dlg").showModal();
+</script></body></html>
